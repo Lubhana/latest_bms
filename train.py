@@ -487,13 +487,24 @@ def evaluate(
 
 def _print_metrics(label: str, m: dict) -> None:
     print(f"\n  {label}")
-    print(f"  {'':14s}  {'R²':>8}  {'MAE':>8}  {'RMSE':>8}")
-    print(f"  {'-'*46}")
+    print(f"  {'':18s}  {'R²':>8}  {'MAE':>8}  {'RMSE':>8}")
+    print(f"  {'-'*50}")
     for name, k in [("SOC", "soc"), ("SOH", "soh"), ("Temperature (°C)", "temp")]:
         print(
-            f"  {name:14s}  "
+            f"  {name:18s}  "
             f"{m[k]['r2']:>8.4f}  {m[k]['mae']:>8.4f}  {m[k]['rmse']:>8.4f}"
         )
+
+
+_IS_TTY = sys.stdout.isatty()
+
+
+def _step_banner(n: int, total: int, desc: str) -> None:
+    """Print a clearly visible header for each major pipeline step."""
+    bar = "━" * 60
+    print(f"\n{bar}")
+    print(f"  STEP {n} / {total}  ─  {desc}")
+    print(f"{bar}")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -533,7 +544,8 @@ def main() -> None:
     )
     print(f"Device: {device}")
 
-    # ── Collect files ───────────────────────────────────────────────────────
+    # ── STEP 1: Collect files ───────────────────────────────────────────────
+    _step_banner(1, 7, "Collecting data files")
     if not nasa_dir.exists():
         sys.exit(f"[ERROR] NASA cycle directory not found: {nasa_dir}")
     if not calce_dir.exists():
@@ -541,13 +553,14 @@ def main() -> None:
 
     nasa_files  = sorted(nasa_dir.glob("cycle_*.csv"))
     calce_files = sorted(calce_dir.glob("cycle_*.csv"))
-    print(f"\nFound {len(nasa_files)} NASA cycle files, "
-          f"{len(calce_files)} CALCE cycle files.")
+    print(f"  NASA  cycle files : {len(nasa_files):,}")
+    print(f"  CALCE cycle files : {len(calce_files):,}")
 
-    # ── NASA battery-identity split ─────────────────────────────────────────
+    # ── STEP 2: Battery-identity split ──────────────────────────────────────
+    _step_banner(2, 7, "Assigning NASA files to train / val / test by battery ID")
     nasa_split = _assign_nasa_split(nasa_files)
-    train_files = nasa_split["train"]
-    val_files   = nasa_split["val"]
+    train_files     = nasa_split["train"]
+    val_files       = nasa_split["val"]
     nasa_test_files = nasa_split["test"]
 
     if not train_files:
@@ -555,23 +568,30 @@ def main() -> None:
             "[ERROR] No training files assigned. "
             "Update NASA_BATTERY_PATTERNS or NASA_BATTERY_RANGES at the top of train.py."
         )
+    print(f"  Train files : {len(train_files):,}")
+    print(f"  Val files   : {len(val_files):,}")
+    print(f"  Test files  : {len(nasa_test_files):,}  (NASA)  +  "
+          f"{len(calce_files):,}  (CALCE, all → test)")
 
-    # ── Load SOH maps ───────────────────────────────────────────────────────
+    # ── STEP 3: Load SOH maps ───────────────────────────────────────────────
+    _step_banner(3, 7, "Loading SOH maps from soh.csv files")
     nasa_soh_map  = _load_soh_map(nasa_soh_csv)
     calce_soh_map = _load_soh_map(calce_soh_csv)
-    print(f"SOH map  NASA: {len(nasa_soh_map)} entries, "
-          f"CALCE: {len(calce_soh_map)} entries")
+    print(f"  NASA  SOH map : {len(nasa_soh_map):,} cycle entries")
+    print(f"  CALCE SOH map : {len(calce_soh_map):,} cycle entries")
 
-    # ── Fit scalers on training split only ─────────────────────────────────
-    print("\nFitting scalers on training data …")
+    # ── STEP 4: Fit scalers ─────────────────────────────────────────────────
+    _step_banner(4, 7, "Fitting StandardScalers on training data only (features + temperature)")
     feat_scaler, temp_scaler = fit_scalers(train_files, nasa_soh_map)
+    print("  Feature scaler : fitted")
+    print("  Temp scaler    : fitted")
 
-    # ── Build datasets ──────────────────────────────────────────────────────
-    print("\nBuilding datasets …")
-    train_ds     = BatteryDataset(train_files,     nasa_soh_map,  feat_scaler, temp_scaler, "train")
-    val_ds       = BatteryDataset(val_files,        nasa_soh_map,  feat_scaler, temp_scaler, "val")
-    nasa_test_ds = BatteryDataset(nasa_test_files,  nasa_soh_map,  feat_scaler, temp_scaler, "NASA test")
-    calce_test_ds= BatteryDataset(calce_files,      calce_soh_map, feat_scaler, temp_scaler, "CALCE test")
+    # ── STEP 5: Build datasets ──────────────────────────────────────────────
+    _step_banner(5, 7, "Building sliding-window datasets (seq_len=64)")
+    train_ds      = BatteryDataset(train_files,     nasa_soh_map,  feat_scaler, temp_scaler, "train")
+    val_ds        = BatteryDataset(val_files,        nasa_soh_map,  feat_scaler, temp_scaler, "val")
+    nasa_test_ds  = BatteryDataset(nasa_test_files,  nasa_soh_map,  feat_scaler, temp_scaler, "NASA test")
+    calce_test_ds = BatteryDataset(calce_files,      calce_soh_map, feat_scaler, temp_scaler, "CALCE test")
 
     if len(train_ds) == 0:
         sys.exit("[ERROR] Training dataset is empty after filtering.")
@@ -583,33 +603,40 @@ def main() -> None:
     nasa_test_loader = DataLoader(nasa_test_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
     calce_loader     = DataLoader(calce_test_ds,batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
 
-    # ── Model — fresh weights, NOT loaded from any checkpoint ──────────────
+    # ── STEP 6: Initialise model ────────────────────────────────────────────
+    _step_banner(6, 7, "Initialising BatteryTransformer (fresh weights — no checkpoint)")
     model = BatteryTransformer(input_dim=INPUT_DIM).to(device)
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"\nModel: {total_params:,} trainable parameters  (input_dim={INPUT_DIM})")
+    print(f"  Architecture : d_model={D_MODEL}  nhead={N_HEADS}  "
+          f"num_layers={N_LAYERS}  seq_len={SEQ_LEN}  input_dim={INPUT_DIM}")
+    print(f"  Parameters   : {total_params:,} trainable")
 
     optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", patience=3, factor=0.5, verbose=False
     )
 
-    # ── Training loop ───────────────────────────────────────────────────────
-    print(f"\nTraining for up to {MAX_EPOCHS} epochs "
-          f"(patience={PATIENCE}, saving best to {save_path}) …\n")
-    print(
-        f"{'Epoch':>6}  {'train_loss':>11}  {'val_loss':>10}  "
-        f"{'SOC R²':>8}  {'SOH R²':>8}  {'TEMP R²':>8}"
-    )
-    print("─" * 68)
+    # ── STEP 7: Train ──────────────────────────────────────────────────────
+    _step_banner(7, 7, f"Training  (max {MAX_EPOCHS} epochs, patience={PATIENCE})")
+    print(f"  Checkpoint will be saved to: {save_path}\n")
 
-    best_val_loss   = float("inf")
+    best_val_loss    = float("inf")
     patience_counter = 0
+    n_train_batches  = len(train_loader)
+    n_val_batches    = len(val_loader)
 
     for epoch in range(1, MAX_EPOCHS + 1):
-        # ── Train ────────────────────────────────────────────────────────
+        # ── Epoch header ─────────────────────────────────────────────────
+        print(f"  {'─'*56}")
+        print(f"  Epoch {epoch:3d} / {MAX_EPOCHS}"
+              f"   patience {patience_counter}/{PATIENCE}"
+              f"   best_val {best_val_loss:.4f}")
+        print(f"  {'─'*56}")
+
+        # ── Train steps ──────────────────────────────────────────────────
         model.train()
         epoch_loss = 0.0
-        for x, y_soc, y_soh, y_temp in train_loader:
+        for step, (x, y_soc, y_soh, y_temp) in enumerate(train_loader, 1):
             x, y_soc, y_soh, y_temp = (t.to(device) for t in (x, y_soc, y_soh, y_temp))
             optimizer.zero_grad()
             sp, shp, tp = model(x)
@@ -618,34 +645,70 @@ def main() -> None:
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             epoch_loss += loss.item()
-        train_loss = epoch_loss / len(train_loader)
 
-        # ── Validate ─────────────────────────────────────────────────────
-        vm = evaluate(model, val_loader, device, temp_scaler)
-        val_loss = vm["loss"]
+            avg_so_far = epoch_loss / step
+            msg = (
+                f"  [TRAIN]  step {step:>{len(str(n_train_batches))}d}"
+                f" / {n_train_batches}"
+                f"   batch_loss={loss.item():>8.4f}"
+                f"   running_avg={avg_so_far:>8.4f}"
+            )
+            if _IS_TTY:
+                print(msg, end="\r", flush=True)
+            else:
+                print(msg, flush=True)
 
+        train_loss = epoch_loss / n_train_batches
+        # Clear the \r line and print final train summary
         print(
-            f"{epoch:6d}  {train_loss:>11.4f}  {val_loss:>10.4f}  "
-            f"{vm['soc']['r2']:>8.4f}  {vm['soh']['r2']:>8.4f}  {vm['temp']['r2']:>8.4f}"
+            f"  [TRAIN]  {n_train_batches}/{n_train_batches} steps done"
+            f"   avg_loss={train_loss:>8.4f}"
+            + (" " * 30 if _IS_TTY else "")
         )
 
+        # ── Validation steps ──────────────────────────────────────────────
+        print(f"  [VAL]    running {n_val_batches} validation batches …",
+              flush=True)
+        vm = evaluate(model, val_loader, device, temp_scaler)
+        val_loss = vm["loss"]
+        print(f"  [VAL]    {n_val_batches}/{n_val_batches} batches done"
+              f"   val_loss={val_loss:>8.4f}")
+
+        # ── Epoch results ─────────────────────────────────────────────────
         scheduler.step(val_loss)
 
-        if val_loss < best_val_loss:
+        improved = val_loss < best_val_loss
+        if improved:
             best_val_loss = val_loss
             patience_counter = 0
             torch.save(model.state_dict(), save_path)
+            ckpt_note = "  ✓ new best — checkpoint saved"
         else:
             patience_counter += 1
-            if patience_counter >= PATIENCE:
-                print(f"\nEarly stopping triggered at epoch {epoch}.")
-                break
+            ckpt_note = f"  no improvement  (patience {patience_counter}/{PATIENCE})"
+
+        print(f"\n  Epoch {epoch} results:")
+        print(f"    train_loss  = {train_loss:.6f}")
+        print(f"    val_loss    = {val_loss:.6f}")
+        print(f"    SOC  R²     = {vm['soc']['r2']:.4f}"
+              f"   MAE={vm['soc']['mae']:.4f}")
+        print(f"    SOH  R²     = {vm['soh']['r2']:.4f}"
+              f"   MAE={vm['soh']['mae']:.4f}")
+        print(f"    TEMP R²     = {vm['temp']['r2']:.4f}"
+              f"   MAE={vm['temp']['mae']:.4f}  (°C)")
+        print(f"    {ckpt_note}")
+
+        if patience_counter >= PATIENCE:
+            print(f"\n  Early stopping triggered at epoch {epoch}.")
+            break
 
     # ── Test evaluation — best model, test set ONLY touched here ───────────
-    print(f"\nLoading best checkpoint from {save_path} …")
+    print(f"\n  Loading best checkpoint from: {save_path}")
     model.load_state_dict(torch.load(save_path, map_location=device))
 
+    print(f"  [TEST]   evaluating NASA test set (B0018) …")
     nasa_test_m  = evaluate(model, nasa_test_loader, device, temp_scaler)
+    print(f"  [TEST]   evaluating CALCE test set …")
     calce_test_m = evaluate(model, calce_loader,     device, temp_scaler)
 
     # Combined: collect raw predictions from both test sets
