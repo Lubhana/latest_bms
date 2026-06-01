@@ -1,0 +1,27 @@
+# Raw data — too large for GitHub
+NASA/
+CX2_4/
+
+# Generated preprocessing outputs
+processed_*/
+
+# Model checkpoints
+*.pt
+*.pth
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# macOS
+.DS_Store
+
+# Logs and temp
+*.log
